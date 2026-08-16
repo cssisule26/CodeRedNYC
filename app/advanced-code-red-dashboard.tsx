@@ -3,6 +3,12 @@
 import { FormEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { LayerGroup as LeafletLayerGroup, Map as LeafletMap } from "leaflet";
 import { feature as topojsonFeature } from "topojson-client";
+import OntologyWorkspace, {
+  type OntologyObject,
+  type OntologyRecommendation,
+  type OntologyRelation,
+  type OntologyStatus,
+} from "./ontology-workspace";
 
 type Borough =
   | "MANHATTAN"
@@ -86,9 +92,9 @@ type NwsAlert = {
   };
 };
 
-type LayerMode = "hvi" | "calls" | "surge" | "none";
+type LayerMode = "hvi" | "surface" | "calls" | "surge" | "none";
 type CallScope = "heat" | "all";
-type DashboardSection = "operations" | "map" | "risk" | "agent" | "sources";
+type DashboardSection = "operations" | "map" | "ontology" | "risk" | "agent" | "sources";
 
 type CallZipRow = { zipcode: string; calls: string };
 type CallDayRow = { day: string; calls: string };
@@ -158,6 +164,8 @@ const NTA_ZIP_URL =
   "https://a816-dohbesp.nyc.gov/IndicatorPublic/data-features/hvi/nta_zip_collapsed.json";
 const NTA_TOPOLOGY_URL =
   "https://raw.githubusercontent.com/nychealth/EHDP-data/production/geography/NTA_2020.topo.json";
+const SURFACE_HEAT_RASTER_URL =
+  "https://newyorkcitycouncil.github.io/heat_map/data/output/f_deviation_smooth.tif";
 const FACILITY_FIELDS =
   "uid,facname,address,boro,zipcode,latitude,longitude,factype,opname";
 const EMS_FACILITY_URL =
@@ -185,6 +193,25 @@ const heatColors: Record<number, string> = {
   5: "#8e1d2f",
 };
 
+const surfaceHeatStops = [
+  { value: -8, color: "#253494" },
+  { value: -6, color: "#2c7fb8" },
+  { value: -4, color: "#41b6c4" },
+  { value: -2, color: "#a1dab4" },
+  { value: 0, color: "#ffffcc" },
+  { value: 2, color: "#fed976" },
+  { value: 4, color: "#fd8d3c" },
+  { value: 6, color: "#e31a1c" },
+  { value: 8, color: "#800026" },
+];
+
+function surfaceHeatColor(value: number): string {
+  if (!Number.isFinite(value) || Math.abs(value) > 100) return "rgba(0,0,0,0)";
+  const bounded = Math.max(-8, Math.min(8, value));
+  const stop = surfaceHeatStops.find((candidate) => bounded <= candidate.value);
+  return stop?.color ?? surfaceHeatStops[surfaceHeatStops.length - 1].color;
+}
+
 function surgeColor(score: number): string {
   if (score >= 80) return "#7f1725";
   if (score >= 65) return "#c92f3a";
@@ -210,16 +237,18 @@ const boroughLabels: Record<Borough, string> = {
 };
 
 const sectionTitles: Record<DashboardSection, string> = {
-  operations: "Live Operations",
-  map: "Dispatch Map",
-  risk: "Risk Assessment",
-  agent: "CodeRed Agent",
+  operations: "Base Command",
+  map: "Live Response Map",
+  ontology: "Operational Ontology",
+  risk: "Forecast & Risk",
+  agent: "Operations Agent",
   sources: "Data & Sources",
 };
 
 const dashboardSections: DashboardSection[] = [
   "operations",
   "map",
+  "ontology",
   "risk",
   "agent",
   "sources",
@@ -787,7 +816,9 @@ function ResponseMap({
   const mapRef = useRef<LeafletMap | null>(null);
   const overlayRef = useRef<LeafletLayerGroup | null>(null);
   const leafletRef = useRef<typeof import("leaflet") | null>(null);
+  const renderTokenRef = useRef(0);
   const [mapReady, setMapReady] = useState(false);
+  const [surfaceStatus, setSurfaceStatus] = useState<"idle" | "loading" | "ready" | "error">("idle");
 
   useEffect(() => {
     let cancelled = false;
@@ -819,7 +850,37 @@ function ResponseMap({
     const map = mapRef.current;
     const overlay = overlayRef.current;
     if (!mapReady || !L || !map || !overlay) return;
+    const renderToken = ++renderTokenRef.current;
     overlay.clearLayers();
+
+    if (layerMode === "surface") {
+      setSurfaceStatus("loading");
+      void (async () => {
+        try {
+          const [rasterResponse, parseModule, layerModule] = await Promise.all([
+            fetch(SURFACE_HEAT_RASTER_URL),
+            import("georaster"),
+            import("georaster-layer-for-leaflet"),
+          ]);
+          if (!rasterResponse.ok) throw new Error("Surface heat raster unavailable");
+          const georaster = await parseModule.default(await rasterResponse.arrayBuffer());
+          if (renderTokenRef.current !== renderToken) return;
+          const GeoRasterLayer = layerModule.default;
+          const rasterLayer = new GeoRasterLayer({
+            georaster,
+            opacity: 0.64,
+            resolution: 96,
+            pixelValuesToColorFn: (values: number[]) => surfaceHeatColor(values[0]),
+          });
+          overlay.addLayer(rasterLayer);
+          setSurfaceStatus("ready");
+        } catch {
+          if (renderTokenRef.current === renderToken) setSurfaceStatus("error");
+        }
+      })();
+    } else {
+      setSurfaceStatus("idle");
+    }
 
     if (layerMode !== "none" && zones.length) {
       const collection = {
@@ -835,10 +896,17 @@ function ResponseMap({
           const surgeScore = surgeScores.get(areaCode) ?? 0;
           const callIntensity = Math.max(0.08, calls / maxCalls);
           return {
-            color: areaCode === selectedAreaCode ? "#ffffff" : "rgba(255,255,255,.72)",
-            weight: areaCode === selectedAreaCode ? 3 : 1,
+            color:
+              areaCode === selectedAreaCode
+                ? "#ffffff"
+                : layerMode === "surface"
+                  ? "rgba(255,255,255,.32)"
+                  : "rgba(255,255,255,.72)",
+            weight: areaCode === selectedAreaCode ? 3 : layerMode === "surface" ? 0.65 : 1,
             fillColor:
-              layerMode === "surge"
+              layerMode === "surface"
+                ? "transparent"
+                : layerMode === "surge"
                 ? surgeColor(surgeScore)
                 : layerMode === "calls"
                 ? calls > 0
@@ -846,7 +914,9 @@ function ResponseMap({
                   : "#9da7ae"
                 : heatColors[score] ?? "#b7c0c7",
             fillOpacity:
-              layerMode === "surge"
+              layerMode === "surface"
+                ? 0
+                : layerMode === "surge"
                 ? areaCode === selectedAreaCode ? 0.88 : 0.68
                 : layerMode === "calls"
                 ? areaCode === selectedAreaCode
@@ -864,7 +934,9 @@ function ResponseMap({
           const calls = callCounts.get(areaCode) ?? 0;
           const surgeScore = surgeScores.get(areaCode) ?? 0;
           const tooltip =
-            layerMode === "surge"
+            layerMode === "surface"
+              ? `${zone?.name ?? areaCode} | Historical Landsat surface-heat exposure | HVI ${score}/5`
+              : layerMode === "surge"
               ? `${zone?.name ?? areaCode} | Heat surge ${surgeScore}/100 | ${surgePeriod ? formatHour(surgePeriod.startTime) : "selected hour"}`
               : layerMode === "calls"
               ? `${zone?.name ?? areaCode} | ${Math.round(calls).toLocaleString()} associated ZIP ${callScope === "heat" ? "heat" : "total"} calls`
@@ -959,6 +1031,9 @@ function ResponseMap({
       map.setView([focus.lat, focus.lon], 13);
     }
     window.setTimeout(() => map.invalidateSize(), 80);
+    return () => {
+      if (renderTokenRef.current === renderToken) renderTokenRef.current += 1;
+    };
   }, [
     base,
     callCounts,
@@ -976,11 +1051,24 @@ function ResponseMap({
     zones,
   ]);
 
-  return <div ref={containerRef} className="street-map" aria-label="Interactive NYC heat operations map" />;
+  return (
+    <>
+      <div ref={containerRef} className="street-map" aria-label="Interactive NYC heat operations map" />
+      {layerMode === "surface" && surfaceStatus !== "ready" && (
+        <div className={`surface-layer-status ${surfaceStatus}`} role="status">
+          {surfaceStatus === "error"
+            ? "Surface heat layer unavailable — other map layers remain active"
+            : "Loading fine-grain Landsat surface heat…"}
+        </div>
+      )}
+    </>
+  );
 }
 
 export default function AdvancedCodeRedDashboard() {
   const [activeSection, setActiveSection] = useState<DashboardSection>("operations");
+  const [baseSessionActive, setBaseSessionActive] = useState(false);
+  const [baseSessionSelection, setBaseSessionSelection] = useState("");
   const [hviRows, setHviRows] = useState<HviRow[]>([]);
   const [boundaries, setBoundaries] = useState<BoundaryFeature[]>([]);
   const [ntaZipRows, setNtaZipRows] = useState<NtaZipRow[]>([]);
@@ -1174,6 +1262,20 @@ export default function AdvancedCodeRedDashboard() {
         .filter((zone) => zone.score > 0),
     [boundaries, hviByArea, zipsByArea],
   );
+
+  const emsBases = useMemo(
+    () => facilities
+      .filter((facility) => facility.kind === "ems")
+      .sort((a, b) => a.facname.localeCompare(b.facname)),
+    [facilities],
+  );
+
+  useEffect(() => {
+    if (!baseSessionSelection && emsBases.length) {
+      const preferred = emsBases.find((facility) => facility.facname.includes("BELVUE")) ?? emsBases[0];
+      setBaseSessionSelection(preferred.uid);
+    }
+  }, [baseSessionSelection, emsBases]);
 
   const selectedZone = useMemo(
     () =>
@@ -1641,6 +1743,14 @@ export default function AdvancedCodeRedDashboard() {
       };
     }
 
+    if (asks("ontology", "relationship", "connected object", "why prioritized", "why it matters operationally")) {
+      return {
+        heading: "How the operational ontology works",
+        body: `CodeRed represents ${selectedZone?.name ?? destination?.label ?? "the selected response area"} as a connected set of operational objects: forecast conditions and active alerts affect a neighborhood; its HVI and recent call history inform the demand estimate; the operating base covers that area; and mapped hospitals are potential receiving-facility context. Selecting an object exposes its fields, source, freshness, and relationships. The action queue is advisory and requires EMS supervisor confirmation—CodeRed does not assign units or make autonomous dispatch decisions.`,
+        evidence: ["NWS forecast and alerts", "NYC HVI", "FDNY EMS history", "NYC Facilities Database"],
+      };
+    }
+
     if (asks("source", "where does the data", "data are you using", "data do you use")) {
       return {
         heading: "Connected public data",
@@ -1810,6 +1920,49 @@ export default function AdvancedCodeRedDashboard() {
     setRegionalAllCallDays([]);
   }, []);
 
+  function activateBaseSession(event: FormEvent) {
+    event.preventDefault();
+    const selectedBase = emsBases.find((facility) => facility.uid === baseSessionSelection);
+    if (!selectedBase) {
+      setMessage("Choose an operating base before opening the command center.");
+      return;
+    }
+    const point = locationFromFacility(selectedBase);
+    const zone = nearestZone(zones, point);
+    setBase(point);
+    setBaseQuery(facilitySuggestion(selectedBase));
+    resetRegionalFeeds();
+    if (zone) {
+      const nearestPoint = locationFromZone(zone);
+      setDestination(nearestPoint);
+      setDestinationQuery(nearestPoint.label);
+      setSelectedAreaCode(zone.code);
+      setSelectedZip(zone.zip);
+      setDestinationAuto(true);
+    }
+    setAgentMessages([{
+      id: `agent-base-${selectedBase.uid}`,
+      role: "agent",
+      heading: "Base ontology synchronized",
+      body: `CodeRed is now scoped to ${selectedBase.facname}. Ask about the base catchment, destination risk, 48-hour demand, active alerts, historical calls, or nearby receiving facilities.`,
+      evidence: ["Selected operating base", "NYC HVI", "FDNY EMS history", "NWS forecast and alerts"],
+    }]);
+    setActiveSection("map");
+    window.history.replaceState(null, "", "#map");
+    setMessage(`Base session opened for ${selectedBase.facname}.`);
+    setBaseSessionActive(true);
+    window.scrollTo({ top: 0 });
+  }
+
+  function endBaseSession() {
+    setBaseSessionActive(false);
+    setActiveSection("operations");
+    setAgentQuestion("");
+    setMessage(null);
+    window.history.replaceState(null, "", "#access");
+    window.scrollTo({ top: 0 });
+  }
+
   async function resolveSearch(kind: "base" | "destination") {
     const query = (kind === "base" ? baseQuery : destinationQuery).trim();
     if (!query) return;
@@ -1924,35 +2077,312 @@ export default function AdvancedCodeRedDashboard() {
     window.scrollTo({ top: 0, behavior: "smooth" });
   }, []);
 
+  const ontologyRiskWindow = riskWindows[0];
+  const ontologyPeakWindow = [...riskWindows].sort((a, b) => b.score - a.score)[0];
+  const ontologyHospital = nearbyFacilities.find((facility) => facility.kind === "hospital");
+  const ontologyCurrentForecast = forecast[0];
+  const ontologyForecastTemperature = ontologyCurrentForecast
+    ? fahrenheit(ontologyCurrentForecast)
+    : null;
+  const ontologyProjectedTotal = Math.round(
+    riskWindows.reduce((sum, window) => sum + window.predictedCalls, 0),
+  );
+  const ontologyLowerTotal = riskWindows.reduce((sum, window) => sum + window.lowerCalls, 0);
+  const ontologyUpperTotal = riskWindows.reduce((sum, window) => sum + window.upperCalls, 0);
+  const ontologySelectedCalls = selectedZone
+    ? Math.round(callCounts.get(selectedZone.code) ?? 0)
+    : 0;
+  const ontologyBaseDistance = base && destination
+    ? haversineMiles(base.lon, base.lat, destination.lon, destination.lat)
+    : null;
+  const ontologyRiskStatus: OntologyStatus = !ontologyRiskWindow
+    ? "unknown"
+    : ontologyRiskWindow.score >= 75
+      ? "critical"
+      : ontologyRiskWindow.score >= 58
+        ? "elevated"
+        : ontologyRiskWindow.score >= 40
+          ? "watch"
+          : "normal";
+  const ontologyHviStatus: OntologyStatus = !selectedZone
+    ? "unknown"
+    : selectedZone.score >= 5
+      ? "critical"
+      : selectedZone.score >= 4
+        ? "elevated"
+        : selectedZone.score >= 3
+          ? "watch"
+          : "normal";
+  const ontologyWeatherStatus: OntologyStatus = ontologyForecastTemperature == null
+    ? "unknown"
+    : ontologyForecastTemperature >= 100
+      ? "critical"
+      : ontologyForecastTemperature >= 95
+        ? "elevated"
+        : ontologyForecastTemperature >= 88
+          ? "watch"
+          : "normal";
+  const ontologyHistoryRatio = riskBaselines.historicalDaily
+    ? riskBaselines.recentDaily / riskBaselines.historicalDaily
+    : 1;
+  const ontologyHistoryStatus: OntologyStatus = !riskBaselines.historicalDaily
+    ? "unknown"
+    : ontologyHistoryRatio >= 1.18
+      ? "elevated"
+      : ontologyHistoryRatio >= 1.06
+        ? "watch"
+        : "normal";
+  const ontologyAlertStatus: OntologyStatus = !alertsUpdated
+    ? "unknown"
+    : alerts.length
+      ? /extreme|severe/i.test(alerts[0]?.properties?.severity ?? "")
+        ? "critical"
+        : "elevated"
+      : "normal";
+  const ontologyLocationLabel = selectedZone?.name ?? destination?.label ?? "Selected response area";
+
+  const ontologyObjects: OntologyObject[] = [
+    {
+      id: "weather",
+      type: "Weather Observation",
+      label: ontologyCurrentForecast?.shortForecast ?? "Forecast pending",
+      metric: ontologyForecastTemperature == null ? "—" : `${Math.round(ontologyForecastTemperature)}°F`,
+      status: ontologyWeatherStatus,
+      freshness: weatherUpdated ? `Checked ${formatDateTime(weatherUpdated)}` : "Connecting to destination forecast",
+      source: "National Weather Service",
+      fields: [
+        { label: "Temperature", value: ontologyForecastTemperature == null ? "Unavailable" : `${Math.round(ontologyForecastTemperature)}°F` },
+        { label: "Relative humidity", value: ontologyCurrentForecast?.relativeHumidity?.value == null ? "Unavailable" : `${Math.round(ontologyCurrentForecast.relativeHumidity.value)}%` },
+        { label: "Forecast", value: ontologyCurrentForecast?.shortForecast ?? "Pending" },
+        { label: "Coordinates", value: destination ? `${destination.lat.toFixed(4)}, ${destination.lon.toFixed(4)}` : "Not resolved" },
+      ],
+    },
+    {
+      id: "alert",
+      type: "Weather Alert",
+      label: alerts[0]?.properties?.event ?? (alertsUpdated ? "No active heat alert" : "Alert feed pending"),
+      metric: alerts.length ? `${alerts.length} active` : alertsUpdated ? "Clear" : "—",
+      status: ontologyAlertStatus,
+      freshness: alertsUpdated ? `Checked ${formatDateTime(alertsUpdated)}` : "Connecting to alert feed",
+      source: "National Weather Service alerts",
+      fields: [
+        { label: "Severity", value: alerts[0]?.properties?.severity ?? (alertsUpdated ? "None" : "Pending") },
+        { label: "Urgency", value: alerts[0]?.properties?.urgency ?? (alertsUpdated ? "None" : "Pending") },
+        { label: "Expires", value: alerts[0]?.properties?.expires ? formatDateTime(alerts[0].properties!.expires) : "Not applicable" },
+        { label: "Coverage", value: destination?.label ?? "No destination" },
+      ],
+    },
+    {
+      id: "area",
+      type: "Response Area",
+      label: ontologyLocationLabel,
+      metric: selectedZone ? `HVI ${selectedZone.score}/5` : "Unmapped",
+      status: ontologyHviStatus,
+      freshness: `HVI source updated ${hviUpdated}`,
+      source: "NYC Heat Vulnerability Index",
+      fields: [
+        { label: "Borough", value: selectedZone ? boroughLabels[selectedZone.borough] : destination?.borough ? boroughLabels[destination.borough] : "Unknown" },
+        { label: "HVI rank", value: selectedZone ? `${selectedZone.score}/5 · ${riskLabels[selectedZone.score]}` : "Not mapped" },
+        { label: "Associated ZIPs", value: selectedZone?.zips.join(", ") || selectedZip || "Unavailable" },
+        { label: "Dispatch destination", value: destination?.label ?? "Not selected" },
+      ],
+    },
+    {
+      id: "demand",
+      type: "Demand Forecast",
+      label: "Modeled EMS pressure",
+      metric: ontologyRiskWindow ? `${ontologyRiskWindow.score}/100` : "Pending",
+      status: ontologyRiskStatus,
+      freshness: weatherUpdated ? `Recomputed from current context at ${formatDateTime(weatherUpdated)}` : "Waiting for forecast and call history",
+      source: "CodeRed derived model",
+      fields: [
+        { label: "Next 48 hours", value: riskWindows.length ? `${ontologyProjectedTotal} calls · ${ontologyLowerTotal}–${ontologyUpperTotal} range` : "Pending" },
+        { label: "Peak window", value: ontologyPeakWindow ? `${ontologyPeakWindow.label} · ${ontologyPeakWindow.score}/100` : "Pending" },
+        { label: "Recent baseline", value: `${riskBaselines.recentDaily.toFixed(1)} calls/day` },
+        { label: "Historical baseline", value: `${riskBaselines.historicalDaily.toFixed(1)} calls/day` },
+      ],
+    },
+    {
+      id: "base",
+      type: "Operating Base",
+      label: base?.label ?? "Operating base not selected",
+      metric: ontologyBaseDistance == null ? "—" : `${ontologyBaseDistance.toFixed(1)} mi`,
+      status: base ? "normal" : "unknown",
+      freshness: base ? "Current operator selection" : "Awaiting operator input",
+      source: base?.source === "facility" ? "NYC Facilities Database" : "NYC Planning GeoSearch",
+      fields: [
+        { label: "Location", value: base?.label ?? "Not selected" },
+        { label: "Borough", value: base?.borough ? boroughLabels[base.borough] : "Unknown" },
+        { label: "ZIP", value: base?.zip ?? "Unavailable" },
+        { label: "Straight-line to area", value: ontologyBaseDistance == null ? "Unavailable" : `${ontologyBaseDistance.toFixed(1)} miles` },
+      ],
+    },
+    {
+      id: "history",
+      type: "EMS Call History",
+      label: `${callScope === "heat" ? "Heat-related" : "All"} incidents`,
+      metric: ontologySelectedCalls.toLocaleString(),
+      status: ontologyHistoryStatus,
+      freshness: `${fromDate} through ${toDate}`,
+      source: "FDNY EMS Incident Dispatch Data",
+      fields: [
+        { label: "Neighborhood-associated calls", value: ontologySelectedCalls.toLocaleString() },
+        { label: "Recent daily baseline", value: `${riskBaselines.recentDaily.toFixed(1)}` },
+        { label: "Historical daily baseline", value: `${riskBaselines.historicalDaily.toFixed(1)}` },
+        { label: "Recent vs historical", value: riskBaselines.historicalDaily ? `${Math.round((ontologyHistoryRatio - 1) * 100)}%` : "Pending" },
+      ],
+    },
+    {
+      id: "hospital",
+      type: "Receiving Facility",
+      label: ontologyHospital?.facname ?? "No mapped hospital within 5 mi",
+      metric: ontologyHospital ? `${ontologyHospital.distance.toFixed(1)} mi` : "—",
+      status: ontologyHospital ? "normal" : "unknown",
+      freshness: "Mapped facility context; availability not connected",
+      source: "NYC Facilities Database",
+      fields: [
+        { label: "Facility", value: ontologyHospital?.facname ?? "Not found" },
+        { label: "Address", value: ontologyHospital?.address ?? "Unavailable" },
+        { label: "Straight-line distance", value: ontologyHospital ? `${ontologyHospital.distance.toFixed(1)} miles` : "Unavailable" },
+        { label: "Operational status", value: "Confirm in agency systems" },
+      ],
+    },
+  ];
+
+  const ontologyRelations: OntologyRelation[] = [
+    { id: "weather-area", from: "weather", to: "area", verb: "conditions", status: ontologyWeatherStatus },
+    { id: "alert-area", from: "alert", to: "area", verb: "affects", status: ontologyAlertStatus },
+    { id: "area-demand", from: "area", to: "demand", verb: "drives", status: ontologyRiskStatus },
+    { id: "base-area", from: "base", to: "area", verb: "covers", status: base ? "normal" : "unknown" },
+    { id: "history-demand", from: "history", to: "demand", verb: "informs", status: ontologyHistoryStatus },
+    { id: "area-hospital", from: "area", to: "hospital", verb: "routes to", status: ontologyHospital ? "normal" : "unknown" },
+  ];
+
+  const ontologyRecommendations: OntologyRecommendation[] = [
+    {
+      id: "staging-review",
+      priority: ontologyRiskStatus === "critical" || ontologyRiskStatus === "elevated" ? "Prepare" : "Review",
+      title: `${ontologyLocationLabel}: review heat-response posture`,
+      rationale: ontologyRiskWindow
+        ? `Current modeled pressure is ${ontologyRiskWindow.score}/100 with HVI ${selectedZone?.score ?? "unavailable"}/5. Review staffing and staging through established supervisory procedures.`
+        : "The risk model is still resolving weather and local call-history evidence. Maintain routine monitoring.",
+      evidence: ["Demand forecast", "HVI response area", "Recent EMS baseline"],
+    },
+    {
+      id: "forecast-review",
+      priority: alerts.length || ontologyWeatherStatus === "elevated" || ontologyWeatherStatus === "critical" ? "Prepare" : "Observe",
+      title: ontologyPeakWindow ? `Monitor the ${ontologyPeakWindow.label} peak window` : "Monitor the next NWS update",
+      rationale: ontologyPeakWindow
+        ? `The highest modeled six-hour window reaches a ${ontologyPeakWindow.heatIndex}°F heat index and ${ontologyPeakWindow.score}/100 pressure score.`
+        : "A destination-specific forecast is not yet available.",
+      evidence: ["NWS hourly forecast", "NWS active alerts"],
+    },
+    {
+      id: "facility-review",
+      priority: ontologyHospital ? "Review" : "Prepare",
+      title: ontologyHospital ? `Confirm ${ontologyHospital.facname}` : "Confirm receiving-facility options",
+      rationale: ontologyHospital
+        ? `This is the nearest mapped hospital at ${ontologyHospital.distance.toFixed(1)} miles straight-line. Capability, traffic, diversion, and capacity are not connected.`
+        : "No mapped hospital was returned within five miles of the selected destination.",
+      evidence: ["NYC Facilities Database", "Destination coordinates"],
+    },
+    {
+      id: "trend-review",
+      priority: ontologyHistoryStatus === "elevated" ? "Prepare" : ontologyHistoryStatus === "watch" ? "Review" : "Observe",
+      title: "Compare recent call pressure with the historical baseline",
+      rationale: riskBaselines.historicalDaily
+        ? `The bounded recent baseline is ${riskBaselines.recentDaily.toFixed(1)} calls/day versus ${riskBaselines.historicalDaily.toFixed(1)} historically for the selected geography.`
+        : "Historical regional call evidence is still loading.",
+      evidence: ["FDNY EMS incident aggregates", `${fromDate} to ${toDate}`],
+    },
+  ];
+
+  if (!baseSessionActive) {
+    const selectedBase = emsBases.find((facility) => facility.uid === baseSessionSelection);
+    return (
+      <main className="base-login-shell">
+        <section className="base-login-visual" aria-label="CodeRed operational overview">
+          <div className="base-login-crosses" aria-hidden="true"><i /><i /><i /><i /><i /><i /></div>
+          <header className="base-login-brand">
+            <span className="minimal-cross" aria-hidden="true" />
+            <div><strong>CODERED</strong><small>NYC EXTREME WEATHER OPERATIONS</small></div>
+          </header>
+          <div className="base-login-copy">
+            <span>BASE-SCOPED DECISION INTELLIGENCE</span>
+            <h1>One operating picture.<br />Every heat-risk object connected.</h1>
+            <p>Select the EMS base responsible for this session. CodeRed will resolve the nearest response area, forecast, demand model, facilities, map, and ontology around that base.</p>
+          </div>
+          <div className="base-login-model" aria-label="Base session data model">
+            <article><i>01</i><div><strong>Resolve</strong><span>Base → response area</span></div></article>
+            <article><i>02</i><div><strong>Connect</strong><span>Weather → HVI → calls</span></div></article>
+            <article><i>03</i><div><strong>Assess</strong><span>Demand → facility context</span></div></article>
+            <article><i>04</i><div><strong>Act</strong><span>Human-confirmed decisions</span></div></article>
+          </div>
+          <footer><span>Public-data planning environment</span><span>Human-in-the-loop · No autonomous dispatch</span></footer>
+        </section>
+
+        <section className="base-login-panel" aria-label="Operating base login">
+          <div className="login-system-status"><i /><span>SYSTEM ONLINE</span><small>{hviRows.length && facilities.length ? "Ontology sources synchronized" : "Connecting public data sources"}</small></div>
+          <form onSubmit={activateBaseSession}>
+            <div className="login-mark-wrap"><span className="minimal-cross large" aria-hidden="true" /></div>
+            <span className="login-eyebrow">CODERED OPERATIONAL ACCESS</span>
+            <h2>Start a base session</h2>
+            <p>The selected operating base becomes the fixed anchor for every map, model, forecast, and agent response in this session.</p>
+            <label htmlFor="base-session-select">OPERATING BASE</label>
+            <div className="base-select-field">
+              <i aria-hidden="true" />
+              <select id="base-session-select" value={baseSessionSelection} onChange={(event) => setBaseSessionSelection(event.target.value)} disabled={loading || !emsBases.length}>
+                {!emsBases.length && <option value="">Loading NYC EMS bases…</option>}
+                {emsBases.map((facility) => <option key={facility.uid} value={facility.uid}>{facility.facname} · {boroughLabels[facility.boro]}</option>)}
+              </select>
+            </div>
+            <div className="base-login-preview">
+              <span>SESSION SCOPE</span>
+              <strong>{selectedBase?.facname ?? "Resolving base directory"}</strong>
+              <small>{selectedBase ? `${selectedBase.address ?? "Mapped facility"} · ${boroughLabels[selectedBase.boro]} ${selectedBase.zipcode ?? ""}` : "NYC Facilities Database"}</small>
+            </div>
+            <button className="base-login-submit" type="submit" disabled={loading || !selectedBase}>
+              {loading ? "Synchronizing data" : "Enter command center"}<span>→</span>
+            </button>
+            <div className="login-assurance"><i /><p><strong>BASE-LOCKED CONTEXT</strong><span>Change operating base only by ending this session.</span></p></div>
+          </form>
+        </section>
+      </main>
+    );
+  }
+
   return (
     <main className="ops-shell">
       <aside className="ops-sidebar">
         <button className="ops-brand code-red-brand" type="button" aria-label="CodeRed EMS Command" onClick={() => openSection("operations")}>
-          <span className="brand-wordmark" aria-hidden="true"><b>CODE</b><strong>RED</strong></span>
-          <small>EMS HEAT COMMAND</small>
+          <span className="minimal-cross" aria-hidden="true" />
+          <span className="brand-wordmark" aria-hidden="true"><b>CODE</b><strong>RED</strong><small>BASE COMMAND</small></span>
         </button>
         <nav aria-label="Dashboard navigation">
-          <button type="button" className={activeSection === "operations" ? "active" : ""} aria-current={activeSection === "operations" ? "page" : undefined} onClick={() => openSection("operations")}><i>01</i> Operations</button>
-          <button type="button" className={activeSection === "map" ? "active" : ""} aria-current={activeSection === "map" ? "page" : undefined} onClick={() => openSection("map")}><i>02</i> Dispatch Map</button>
-          <button type="button" className={activeSection === "risk" ? "active" : ""} aria-current={activeSection === "risk" ? "page" : undefined} onClick={() => openSection("risk")}><i>03</i> Risk Assessment</button>
-          <button type="button" className={activeSection === "agent" ? "active" : ""} aria-current={activeSection === "agent" ? "page" : undefined} onClick={() => openSection("agent")}><i>04</i> CodeRed Agent</button>
-          <button type="button" className={activeSection === "sources" ? "active" : ""} aria-current={activeSection === "sources" ? "page" : undefined} onClick={() => openSection("sources")}><i>05</i> Sources</button>
+          <button type="button" aria-label="Base Command" className={activeSection === "operations" ? "active" : ""} aria-current={activeSection === "operations" ? "page" : undefined} onClick={() => openSection("operations")}><i className="nav-symbol command" aria-hidden="true" /><span>Base Command</span></button>
+          <button type="button" aria-label="Live Map" className={activeSection === "map" ? "active" : ""} aria-current={activeSection === "map" ? "page" : undefined} onClick={() => openSection("map")}><i className="nav-symbol map" aria-hidden="true" /><span>Live Map</span></button>
+          <button type="button" aria-label="Ontology" className={activeSection === "ontology" ? "active" : ""} aria-current={activeSection === "ontology" ? "page" : undefined} onClick={() => openSection("ontology")}><i className="nav-symbol ontology" aria-hidden="true" /><span>Ontology</span></button>
+          <button type="button" aria-label="Forecast and Risk" className={activeSection === "risk" ? "active" : ""} aria-current={activeSection === "risk" ? "page" : undefined} onClick={() => openSection("risk")}><i className="nav-symbol risk" aria-hidden="true" /><span>Forecast & Risk</span></button>
+          <button type="button" aria-label="Agent" className={activeSection === "agent" ? "active" : ""} aria-current={activeSection === "agent" ? "page" : undefined} onClick={() => openSection("agent")}><i className="nav-symbol agent" aria-hidden="true" /><span>Agent</span></button>
+          <button type="button" aria-label="Sources" className={activeSection === "sources" ? "active" : ""} aria-current={activeSection === "sources" ? "page" : undefined} onClick={() => openSection("sources")}><i className="nav-symbol sources" aria-hidden="true" /><span>Sources</span></button>
         </nav>
-        <div className="sidebar-data-status"><i /><div><strong>Public feeds connected</strong><span>Planning prototype</span></div></div>
+        <div className="sidebar-base-scope"><span>ACTIVE BASE</span><strong>{base?.label ?? "No base"}</strong><small>{base?.borough ? boroughLabels[base.borough] : "NYC"} · Fixed session anchor</small></div>
+        <div className="sidebar-data-status"><i /><div><strong>Ontology synchronized</strong><span>Planning prototype</span></div></div>
       </aside>
 
       <div className="ops-workspace">
         <header className="ops-header">
           <div><p>CODERED / {activeSection.toUpperCase()}</p><h1>{sectionTitles[activeSection]}</h1></div>
-          <div className="header-status"><span><i /> SYSTEM READY</span><strong>{new Intl.DateTimeFormat("en-US", { month: "short", day: "numeric", year: "numeric", timeZone: "America/New_York" }).format(new Date())}</strong><b>NYC</b></div>
+          <div className="header-base"><span>OPERATING BASE</span><strong>{base?.label ?? "Not selected"}</strong></div>
+          <div className="header-status"><span><i /> LIVE</span><strong>{new Intl.DateTimeFormat("en-US", { month: "short", day: "numeric", year: "numeric", timeZone: "America/New_York" }).format(new Date())}</strong><button type="button" onClick={endBaseSession}>Switch base</button></div>
         </header>
 
         {activeSection === "operations" && <div className="dashboard-view" id="operations">
           <section className="freshness-strip" id="freshness" aria-label="Data freshness">
-            <article><span>HVI NEIGHBORHOODS</span><strong>{hviUpdated}</strong><small>Official source metadata update</small></article>
-            <article className="live"><span>NWS FORECAST</span><strong>{weatherUpdated ? "Connected" : "Loading"}</strong><small>Destination-specific hourly feed</small></article>
-            <article><span>EMS CALL HISTORY</span><strong>Through Jun 30, 2026</strong><small>NYC Open Data updated Jul 15</small></article>
-            <article><span>CURRENT FORECAST</span><strong>{forecast[0] ? `${forecast[0].temperature}°${forecast[0].temperatureUnit}` : "Loading"}</strong><small>{forecast[0]?.shortForecast ?? "Waiting for NWS"}</small></article>
+            <article className="live"><span>BASE OBJECT</span><strong>{base?.label ?? "Not selected"}</strong><small>Fixed ontology anchor for this session</small></article>
+            <article><span>HVI MODEL</span><strong>{hviUpdated}</strong><small>Official neighborhood vulnerability baseline</small></article>
+            <article className="live"><span>NWS SIGNALS</span><strong>{weatherUpdated ? "Connected" : "Loading"}</strong><small>Destination-specific forecast and alerts</small></article>
+            <article><span>EMS INCIDENTS</span><strong>Through Jun 30, 2026</strong><small>Recent and historical demand evidence</small></article>
           </section>
 
           <section className={`live-alert-banner ${alerts.length ? "active" : alertsUpdated ? "clear" : "checking"}`} role="status" aria-live="polite">
@@ -1965,13 +2395,14 @@ export default function AdvancedCodeRedDashboard() {
           </section>
 
           <section className="location-section">
-          <div className="section-heading"><span>01</span><div><p>DISPATCH SETUP</p><h2>Operating base and exact response location</h2></div><small>Enter an address or select an HVI neighborhood; base selection assigns the nearest area</small></div>
+          <div className="section-heading"><span>01</span><div><p>BASE-SCOPED OPERATIONS</p><h2>Fixed operating base and active response location</h2></div><small>Every object, forecast, and recommendation remains anchored to this base</small></div>
           <div className="location-grid">
-            <form onSubmit={(event) => handleSearch(event, "base")}>
-              <label htmlFor="base-search">OPERATING BASE</label>
-              <div className="search-field"><i className="base-icon" /><input id="base-search" list="facility-suggestions" value={baseQuery} onChange={(event) => setBaseQuery(event.target.value)} placeholder="Station, hospital, or NYC address" /><button type="submit" disabled={searching === "base"}>{searching === "base" ? "Locating" : "Locate"}</button></div>
-              <span className="location-meta">{base?.zip ? `${base.zip} · ` : ""}{base?.borough ? boroughLabels[base.borough] : "NYC"}<b>BASE LOCKED</b></span>
-            </form>
+            <div className="locked-base-card">
+              <span>SESSION OPERATING BASE</span>
+              <div><i className="minimal-cross" aria-hidden="true" /><strong>{base?.label ?? "Operating base"}</strong></div>
+              <p>{base?.zip ? `${base.zip} · ` : ""}{base?.borough ? boroughLabels[base.borough] : "NYC"}</p>
+              <small><i /> BASE LOCKED FOR THIS SESSION</small>
+            </div>
             <form onSubmit={(event) => handleSearch(event, "destination")}>
               <label htmlFor="destination-search">DISPATCH ADDRESS OR RESPONSE AREA</label>
               <div className="search-field"><i className="destination-icon" /><input id="destination-search" list="zone-suggestions" value={destinationQuery} onChange={(event) => setDestinationQuery(event.target.value)} placeholder="Exact address, place, ZIP, or neighborhood" /><button type="submit" disabled={searching === "destination"}>{searching === "destination" ? "Updating" : "Update all views"}</button></div>
@@ -1984,7 +2415,6 @@ export default function AdvancedCodeRedDashboard() {
                 <button type="button" onClick={autoSelectNearestDestination}>Nearest to base</button>
               </div>
             </form>
-            <datalist id="facility-suggestions">{facilities.map((facility) => <option key={facility.uid} value={facilitySuggestion(facility)} />)}</datalist>
             <datalist id="zone-suggestions">{zones.map((zone) => <option key={zone.code} value={zone.name}>{`HVI ${zone.score}/5 · ${zone.zips.join(", ")}`}</option>)}</datalist>
           </div>
           {message && <p className="inline-message">{message}</p>}
@@ -1998,11 +2428,15 @@ export default function AdvancedCodeRedDashboard() {
         </section>
 
         <ResponseAnalytics forecastSeries={forecastSeries} callTrend={callTrend} priorities={localPriorityRows} regionName={selectedZone?.name ?? destination?.label ?? "Selected area"} selectedAreaCode={selectedZone?.code} onSelectZone={selectZone} />
+        <div className="view-actions"><button type="button" onClick={() => openSection("map")}>Inspect map <span>→</span></button><button type="button" className="primary" onClick={() => openSection("ontology")}>Open operational model <span>→</span></button></div>
         </div>}
 
         {activeSection === "map" && <div className="dashboard-view map-dashboard-view" id="map">
         <section className="street-map-section" id="response-map">
-          <div className="section-heading compact"><span>MAP</span><div><p>DISPATCH COVERAGE MAP</p><h2>{selectedZone?.name ?? destination?.label ?? "NYC response view"}</h2></div><div className="map-layer-controls" role="group" aria-label="Map layers"><button className={layerMode === "hvi" ? "active" : ""} onClick={() => setLayerMode(layerMode === "hvi" ? "none" : "hvi")}><i className="heat-swatch" /> HVI</button><button className={layerMode === "surge" ? "active" : ""} onClick={() => setLayerMode(layerMode === "surge" ? "none" : "surge")}><i className="surge-swatch" /> Forecast risk</button><button className={layerMode === "calls" ? "active" : ""} onClick={() => setLayerMode(layerMode === "calls" ? "none" : "calls")}><i className="calls-swatch" /> EMS calls</button><button className={showHospitals ? "active" : ""} onClick={() => setShowHospitals((value) => !value)}><i className="hospital-swatch">H</i> Hospitals</button><button className={showEms ? "active" : ""} onClick={() => setShowEms((value) => !value)}><i className="ems-swatch">E</i> EMS bases</button></div></div>
+          <div className="section-heading compact">
+            <span>MAP</span>
+            <div><p>MULTI-SIGNAL DISPATCH INTELLIGENCE</p><h2>{selectedZone?.name ?? destination?.label ?? "NYC response view"}</h2></div>
+          </div>
           <form className="map-call-filters" onSubmit={analyzeHistory}>
             <div><span>EMS CALL HISTORY</span><strong>Update the call layer</strong><small>Available through June 30, 2026</small></div>
             <label>FROM<input type="date" min="2013-01-01" max="2026-06-30" value={fromDate} onChange={(event) => { setFromDate(event.target.value); setRegionalCallDays([]); setRegionalAllCallDays([]); }} /></label>
@@ -2016,11 +2450,23 @@ export default function AdvancedCodeRedDashboard() {
             <div className="timeline-hours">{forecast.slice(0, 6).map((period, index) => <button type="button" key={period.number} className={index === forecastHourIndex ? "active" : ""} onClick={() => { setForecastHourIndex(index); setLayerMode("surge"); }}><span>{formatHour(period.startTime)}</span><strong>{period.temperature}°</strong></button>)}</div>
             <small>Score = HVI 45% + selected historical EMS calls 35% + NWS temperature/humidity 20%. Planning index only.</small>
           </div>
+          <div className="map-toolbar">
+            <div><span>MAP INDEX</span><small>Select one risk surface and toggle response assets</small></div>
+            <div className="map-layer-controls" role="group" aria-label="Map index and response assets">
+              <button type="button" className={layerMode === "hvi" ? "active" : ""} onClick={() => setLayerMode(layerMode === "hvi" ? "none" : "hvi")}><i className="heat-swatch" /> HVI</button>
+              <button type="button" className={layerMode === "surface" ? "active" : ""} onClick={() => setLayerMode(layerMode === "surface" ? "none" : "surface")}><i className="surface-swatch" /> Surface heat</button>
+              <button type="button" className={layerMode === "surge" ? "active" : ""} onClick={() => setLayerMode(layerMode === "surge" ? "none" : "surge")}><i className="surge-swatch" /> Forecast risk</button>
+              <button type="button" className={layerMode === "calls" ? "active" : ""} onClick={() => setLayerMode(layerMode === "calls" ? "none" : "calls")}><i className="calls-swatch" /> EMS calls</button>
+              <button type="button" className={showHospitals ? "active" : ""} onClick={() => setShowHospitals((value) => !value)}><i className="hospital-swatch">H</i> Hospitals</button>
+              <button type="button" className={showEms ? "active" : ""} onClick={() => setShowEms((value) => !value)}><i className="ems-swatch">E</i> EMS bases</button>
+            </div>
+          </div>
           <div className="street-map-layout">
             <div className="map-frame">
               {loading && <div className="map-loading">Loading NYC street map…</div>}
               <ResponseMap zones={zones} facilities={facilities} base={base} destination={destination} selectedAreaCode={selectedZone?.code} layerMode={layerMode} callCounts={callCounts} callScope={callScope} surgeScores={surgeScores} surgePeriod={selectedForecast} showHospitals={showHospitals} showEms={showEms} onSelectZone={selectZone} />
               {layerMode === "hvi" && <div className="hvi-legend"><span>HVI</span>{[1,2,3,4,5].map((score) => <i key={score} style={{ backgroundColor: heatColors[score] }}>{score}</i>)}<em>higher risk</em></div>}
+              {layerMode === "surface" && <div className="surface-legend"><span>SURFACE TEMP DEVIATION</span><i />{[-8,-4,0,4,8].map((value) => <b key={value}>{value > 0 ? "+" : ""}{value}°</b>)}<em>vs NYC summer mean</em></div>}
               {layerMode === "calls" && <div className="call-legend"><span>EMS {callScope === "heat" ? "HEAT" : "TOTAL"} CALLS</span><i /><em>darker = more calls</em></div>}
               {layerMode === "surge" && <div className="surge-legend"><span>HEAT SURGE</span><i /><em>0–100 relative planning score</em></div>}
             </div>
@@ -2029,6 +2475,7 @@ export default function AdvancedCodeRedDashboard() {
               <div className="brief-destination"><small>HVI NEIGHBORHOOD</small><strong>{selectedZone?.score ?? "—"}<span>/5</span></strong><p>{selectedZone?.name ?? destination?.label ?? "Select a location"}</p><small className="brief-zips">ZIPs {selectedZone?.zips.join(", ") || selectedZip || "not mapped"}</small></div>
               <div className="current-weather"><div><span>CURRENT NWS FORECAST</span><small>{forecast[0] ? formatHour(forecast[0].startTime) : "Pending"}</small></div><strong>{forecast[0]?.temperature ?? "—"}<em>{forecast[0] ? `°${forecast[0].temperatureUnit}` : ""}</em></strong><p>{forecast[0]?.shortForecast ?? "Forecast unavailable"} · {forecast[0]?.relativeHumidity?.value == null ? "Humidity unavailable" : `${Math.round(forecast[0].relativeHumidity.value)}% RH`}</p></div>
               <div className="brief-surge"><div><span>SELECTED-HOUR RISK</span><strong>{selectedZone ? surgeScores.get(selectedZone.code) ?? "—" : "—"}<small>/100</small></strong></div><p>{selectedForecast ? `${formatHour(selectedForecast.startTime)} · relative neighborhood signal` : "Waiting for hourly weather"}</p></div>
+              <div className="surface-context"><span>MICROCLIMATE BASELINE</span><strong>30 m Landsat source</strong><p>Historical surface temperature is a separate exposure signal—not the current air temperature. Select <b>Surface heat</b> to inspect block-scale variation.</p></div>
               <div className="hourly-panel">
                 <div className="hourly-heading"><span>NWS HOURLY FORECAST</span><small>{weatherUpdated ? `Updated ${formatHour(weatherUpdated)}` : "Connecting…"}</small></div>
                 <div className="hourly-list">{forecast.length ? forecast.slice(0,4).map((period, index) => <button type="button" className={index === forecastHourIndex ? "active" : ""} key={period.number} onClick={() => { setForecastHourIndex(index); setLayerMode("surge"); }}><span>{formatHour(period.startTime)}</span><strong>{period.temperature}°{period.temperatureUnit}</strong><small>{period.relativeHumidity?.value == null ? "—" : `${Math.round(period.relativeHumidity.value)}% RH`}</small><p>{period.shortForecast}</p></button>) : <p className="forecast-empty">Hourly weather is temporarily unavailable.</p>}</div>
@@ -2037,7 +2484,27 @@ export default function AdvancedCodeRedDashboard() {
               <p className="brief-caveat">Decision-support prototype. EMS incidents are ZIP aggregates associated with each HVI neighborhood; ZIP and NTA boundaries do not align exactly. NWS forecast and alerts are current. This map is not a navigation or dispatch system.</p>
             </aside>
           </div>
+          <div className="map-signal-explainer" aria-label="How the map signals relate">
+            <header><span>SIGNAL STACK</span><strong>How CodeRed turns public data into operational context</strong><small>Each signal remains independently inspectable; the combined score is advisory.</small></header>
+            <div className="map-intelligence-grid">
+              <article className={layerMode === "surface" ? "active" : ""}><span>PHYSICAL EXPOSURE</span><strong>Landsat surface heat</strong><p>Fine-grain historical deviation from the NYC summer mean, smoothed across roughly half a mile.</p></article>
+              <article className={layerMode === "hvi" ? "active" : ""}><span>STRUCTURAL RISK</span><strong>Heat vulnerability</strong><p>Neighborhood HVI reflects heat exposure, green space, home cooling access, income, and health sensitivity.</p></article>
+              <article><span>CURRENT CONDITIONS</span><strong>Live NWS forecast</strong><p>Address-specific temperature, humidity, precipitation, alerts, and the next 48 hours.</p></article>
+              <article className={layerMode === "surge" || layerMode === "calls" ? "active" : ""}><span>OPERATIONAL IMPACT</span><strong>EMS demand pressure</strong><p>Recent and historical calls combined with forecast weather and vulnerability.</p></article>
+            </div>
+          </div>
         </section>
+        </div>}
+
+        {activeSection === "ontology" && <div className="dashboard-view" id="ontology">
+          <OntologyWorkspace
+            objects={ontologyObjects}
+            relations={ontologyRelations}
+            recommendations={ontologyRecommendations}
+            locationLabel={ontologyLocationLabel}
+            onOpenMap={() => { setLayerMode("surge"); openSection("map"); }}
+            onAskAgent={(question) => { setAgentQuestion(question); openSection("agent"); }}
+          />
         </div>}
 
         {activeSection === "risk" && <div className="dashboard-view" id="risk">
@@ -2057,10 +2524,10 @@ export default function AdvancedCodeRedDashboard() {
 
         {activeSection === "agent" && <div className="dashboard-view" id="agent">
         <section className="agent-section">
-          <div className="section-heading compact"><span>04</span><div><p>DATA-GROUNDED OPERATIONS CHAT</p><h2>CodeRed Agent</h2></div><small>Conversational summaries from the live dashboard context</small></div>
+          <div className="section-heading compact"><span>05</span><div><p>ONTOLOGY-GROUNDED OPERATIONS CHAT</p><h2>CodeRed Agent</h2></div><small>Reasoning traces from the active base, linked objects, and public-data context</small></div>
           <div className="agent-layout">
             <div className="agent-chat-panel">
-              <header className="agent-chat-header"><i>CR</i><div><strong>CodeRed Agent</strong><p>{selectedZone?.name ?? destination?.label ?? "No destination selected"}</p></div><span className={agentThinking ? "thinking" : ""}><i /> {agentThinking ? "ANALYZING" : "DATA CONNECTED"}</span></header>
+              <header className="agent-chat-header"><i>+</i><div><strong>CodeRed Agent</strong><p>{base?.label ?? "No base"} → {selectedZone?.name ?? destination?.label ?? "No destination selected"}</p></div><span className={agentThinking ? "thinking" : ""}><i /> {agentThinking ? "ANALYZING" : "ONTOLOGY CONNECTED"}</span></header>
               <div className="agent-messages" ref={agentMessagesRef} role="log" aria-live="polite" aria-busy={agentThinking} aria-label="Conversation with CodeRed Agent">
                 {agentMessages.map((chatMessage) => chatMessage.role === "user" ? (
                   <article className="agent-message user" key={chatMessage.id}><span>YOU</span><p>{chatMessage.body}</p></article>
@@ -2073,7 +2540,7 @@ export default function AdvancedCodeRedDashboard() {
                 {agentThinking && <article className="agent-message assistant agent-typing" aria-label="CodeRed Agent is analyzing"><i>CR</i><div><span>CODERED AGENT</span><p><b /><b /><b /></p></div></article>}
               </div>
               <div className="agent-suggested-prompts">
-                {["What is the 48-hour demand forecast?", "Where might be most affected?", "Is there a live heat alert?", "Which hospital is nearest?"].map((prompt) => <button type="button" key={prompt} disabled={agentThinking} onClick={() => askAgent(prompt)}>{prompt}</button>)}
+                {["Explain the operational ontology", "What is the 48-hour demand forecast?", "Where might be most affected?", "Which hospital is nearest?"].map((prompt) => <button type="button" key={prompt} disabled={agentThinking} onClick={() => askAgent(prompt)}>{prompt}</button>)}
               </div>
               <form className="agent-input" onSubmit={submitAgent}><input value={agentQuestion} disabled={agentThinking} onChange={(event) => setAgentQuestion(event.target.value)} placeholder="Ask a question in plain language…" aria-label="Message CodeRed Agent" /><button type="submit" disabled={!agentQuestion.trim() || agentThinking}>{agentThinking ? "Analyzing" : "Send"}</button></form>
               <p className="agent-disclaimer">Live data assistant for planning support. It does not issue dispatch instructions, assign units, or replace CAD and clinical protocols.</p>
@@ -2093,9 +2560,10 @@ export default function AdvancedCodeRedDashboard() {
 
         {activeSection === "sources" && <div className="dashboard-view" id="sources">
         <section className="source-section">
-          <div className="section-heading compact"><span>05</span><div><p>OFFICIAL SOURCES</p><h2>HVI, 48-hour weather, EMS history, and locations</h2></div></div>
+          <div className="section-heading compact"><span>06</span><div><p>OFFICIAL SOURCES</p><h2>HVI, 48-hour weather, EMS history, and locations</h2></div></div>
           <div className="source-cards">
             <a href="https://a816-dohbesp.nyc.gov/IndicatorPublic/data-features/hvi/" target="_blank" rel="noreferrer"><span>HVI BASELINE</span><strong>NYC Heat Vulnerability Index</strong><small>Surface temperature, green space, home AC, and income · updated Apr 21, 2026</small></a>
+            <a href="https://newyorkcitycouncil.github.io/heat_map/" target="_blank" rel="noreferrer"><span>SURFACE HEAT RASTER</span><strong>NYC Council Landsat Heat Map</strong><small>30 m Landsat 8 surface temperature · relative deviation from the NYC summer mean · smoothed for neighborhood context</small></a>
             <a href="https://www.weather.gov/documentation/services-web-api" target="_blank" rel="noreferrer"><span>LIVE + 48H WEATHER</span><strong>National Weather Service API</strong><small>Destination-specific hourly forecast and active alerts · auto-refreshing</small></a>
             <a href="https://data.cityofnewyork.us/Public-Safety/EMS-Incident-Dispatch-Data/76xm-jjuj" target="_blank" rel="noreferrer"><span>CALL HISTORY</span><strong>FDNY EMS Incident Dispatch Data</strong><small>ZIP-level public aggregates · mapped to associated neighborhoods</small></a>
             <a href="https://data.cityofnewyork.us/City-Government/Facilities-Database/ji82-xba5" target="_blank" rel="noreferrer"><span>FACILITIES</span><strong>NYC Facilities Database</strong><small>Mapped hospitals and EMS stations</small></a>

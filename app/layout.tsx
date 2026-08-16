@@ -4,7 +4,7 @@ import "./codered-advanced.css";
 export const metadata: Metadata = {
   title: "CodeRed — NYC Heat Operations",
   description:
-    "A street-level NYC heat vulnerability, hourly weather, facility, and EMS planning dashboard.",
+    "A base-scoped NYC EMS heat operations platform connecting maps, forecasts, demand, facilities, and an operational ontology.",
   other: {
     "codex-preview": "development",
   },
