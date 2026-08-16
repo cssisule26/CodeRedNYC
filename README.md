@@ -4,10 +4,6 @@ CodeRed NYC is an extreme-weather decision-support dashboard designed to help Ne
 
 Built for the New York Public Library and Major League Hacking **Built for NYC** hackathon.
 
-## Live Demo
-
-[Open CodeRed NYC](https://heatsignal-nyc.cssisule.chatgpt.site)
-
 ## Project Overview
 
 Extreme heat does not affect every NYC neighborhood equally. CodeRed combines physical exposure, structural vulnerability, EMS demand, and facility context around a selected operating base or dispatch address.
