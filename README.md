@@ -1,108 +1,192 @@
-# vinext-starter
+# CodeRed NYC
 
-A clean full-stack starter running on
-[vinext](https://github.com/cloudflare/vinext), with optional Cloudflare D1 and
-Drizzle support.
+**Neighborhood-level heat intelligence for EMS planning and response.**
 
-## Prerequisites
+[View the live dashboard](https://heatsignal-nyc.cssisule.chatgpt.site)
+
+CodeRed NYC is an emergency-response decision-support dashboard that combines live weather, community heat vulnerability, recent EMS demand, historical call patterns, and nearby response resources. It helps EMS teams understand where heat-related demand may rise, evaluate a specific operating base or dispatch address, and prepare for the next 48 hours.
+
+> [!IMPORTANT]
+> CodeRed is a planning prototype. It does not replace 911 computer-aided dispatch, unit-status systems, clinical judgment, official weather guidance, or agency operating procedures.
+
+## Why CodeRed
+
+Extreme heat does not affect every New York City neighborhood equally. The same temperature can produce different medical consequences depending on age, chronic illness, housing conditions, air-conditioning access, tree coverage, poverty, and existing emergency demand.
+
+Citywide weather readings and a standalone heatmap cannot show the full operational picture. CodeRed connects four questions that EMS planners need to answer:
+
+1. What conditions are expected at the incident location?
+2. Which nearby communities are most vulnerable?
+3. Where has EMS demand recently been highest?
+4. Which hospitals and EMS facilities are closest?
+
+## Key Features
+
+### Operations
+
+- Search for a NYC address or select an EMS operating base.
+- Automatically identify the nearest dispatch destination after selecting a base.
+- Manually override the suggested destination when operational needs differ.
+- Update the dashboard, regional forecast, charts, risk assessment, map, and agent context from one action.
+
+### Interactive Map
+
+- Navigate a detailed Leaflet map centered on the selected location.
+- Select individual neighborhood regions without obscuring the underlying map.
+- Toggle layers for Heat Vulnerability Index, EMS call history, and modeled surge risk.
+- Highlight nearby hospitals and EMS facilities.
+- Compare nearby communities using location-specific conditions rather than a single citywide value.
+
+### Forecast and Analytics
+
+- Retrieve destination-specific National Weather Service forecasts and active alerts.
+- Display temperature, humidity, heat index, precipitation probability, and forecast pressure.
+- Compare recent and historical EMS call patterns for ZIP codes associated with the selected area.
+- Rank nearby priority neighborhoods using vulnerability, call activity, and forecast conditions.
+
+### Risk Assessment
+
+- Estimate EMS demand across six-hour operating windows for the next 48 hours.
+- Show a modeled call range rather than a single overconfident prediction.
+- Explain the contribution of recent demand, historical demand, weather, alerts, and HVI.
+- Identify the expected peak-pressure window and provide a conservative composite risk score.
+
+### CodeRed Agent
+
+- Ask operational questions in a chatbot-style interface.
+- Receive responses grounded in the currently selected destination and dashboard data.
+- Explore questions such as:
+  - Where might EMS demand be highest?
+  - Which nearby neighborhood is most vulnerable?
+  - When is the projected peak-pressure window?
+  - Which hospitals or EMS bases are closest?
+
+## Data Sources
+
+| Signal | Source | Use in CodeRed |
+| --- | --- | --- |
+| Heat vulnerability | [NYC DOHMH Heat Vulnerability Index](https://data.cityofnewyork.us/Health/Heat-Vulnerability-Index-Rankings/4mhf-duep/about_data) | Neighborhood-level structural heat vulnerability |
+| EMS incidents | [FDNY EMS Incident Dispatch Data](https://data.cityofnewyork.us/Public-Safety/EMS-Incident-Dispatch-Data/76xm-jjuj/about_data) | Recent and historical ZIP-level call aggregates |
+| Weather and alerts | [National Weather Service API](https://www.weather.gov/documentation/services-web-api) | Hourly forecasts, humidity, precipitation, and active alerts |
+| Facilities | [NYC Facilities Database](https://data.cityofnewyork.us/City-Government/Facilities-Database/ji82-xba5/about_data) | Hospital and EMS facility locations |
+| Address search | [NYC Planning GeoSearch](https://geosearch.planninglabs.nyc/) | NYC address and place geocoding |
+
+HVI describes longer-term neighborhood vulnerability and is not a live weather measurement. EMS records are available according to the NYC Open Data publication schedule and are not a live CAD feed. Weather and alert information refreshes from the National Weather Service while the dashboard is active.
+
+## Risk Methodology
+
+CodeRed does not estimate demand from temperature alone. It begins with a local EMS baseline that blends recent and longer-term activity:
+
+$$
+D_{base} = 0.60D_{recent} + 0.40D_{historical}
+$$
+
+The dashboard then applies bounded adjustments for:
+
+- forecast heat index and humidity;
+- time of day and weekend effects;
+- active National Weather Service alerts; and
+- neighborhood Heat Vulnerability Index.
+
+Conceptually:
+
+$$
+R = D_{base} + \Delta_{weather} + \Delta_{alert} + \Delta_{HVI}
+$$
+
+Recent spikes and forecast uplift are capped to reduce unrealistic projections. ZIP-level calls are normalized when associated with multiple neighborhood areas. The result is a transparent, directional planning estimate that still requires formal model fitting, back-testing, calibration, and agency validation before operational deployment.
+
+## Technology
+
+- TypeScript and React
+- Vinext / Next-compatible application structure
+- Leaflet for interactive mapping
+- TopoJSON for neighborhood boundaries
+- NYC Open Data Socrata APIs
+- National Weather Service API
+- NYC Planning GeoSearch
+- Cloudflare-compatible deployment through OpenAI Sites
+
+## Local Development
+
+### Prerequisites
 
 - Node.js `>=22.13.0`
-- Linux with `flock`, `curl`, and GNU `timeout`
+- npm
+- Linux environment with `flock`, `curl`, and GNU `timeout` for the included lifecycle scripts
 
-## Sites Lifecycle
+### Install and run
 
-The Sites lifecycle CLI runs the locked dependency install before returning this checkout. Edit the source under `app/`, then checkpoint when a coherent milestone is ready to inspect or share. The remote Sites builder runs `npm run build` against the pushed commit. Do not repeat install or build as a normal pre-checkpoint step.
-
-This starter does not use `wrangler.jsonc`.
-
-`install:ci` is intentionally a single, non-retrying `npm ci`. It refuses a concurrent install for the same project, consumes a matching image-seeded npm cache with `--prefer-offline` while retaining registry fallback for a missing cache object, otherwise downloads and verifies the complete vinext tarball recorded in `package-lock.json`, limits npm to one socket, and terminates a stalled install. `build` applies a short timeout and then validates the Sites artifact. These helpers target Linux and use GNU `timeout`; they are not native macOS scripts.
-
-Scripts that need writable project-scoped home, npm, XDG, and temporary paths use `scripts/sites-env.sh`. The `dev` and `start` scripts honor the caller's runtime environment and keep Wrangler logs inside the checkout. The generated `.sites-runtime/` directory is disposable and ignored by Git.
-
-## Included Shape
-
-- edit site code under `app/`
-- `app/chatgpt-auth.ts` provides optional dispatch-owned ChatGPT sign-in helpers
-- `.openai/hosting.json` declares optional Sites D1 and R2 bindings
-- `vite.config.ts` simulates declared bindings for local development
-- `db/index.ts` reads the D1 binding from the Cloudflare Worker environment
-- `db/schema.ts` starts intentionally empty
-- `examples/d1/` contains an optional D1 example surface
-- `drizzle.config.ts` supports local migration generation when needed
-
-## Workspace Auth Headers
-
-OpenAI workspace sites can read the current user's email from
-`oai-authenticated-user-email`.
-
-SIWC-authenticated workspace sites may also receive
-`oai-authenticated-user-full-name` when the user's SIWC profile has a non-empty
-`name` claim. The full-name value is percent-encoded UTF-8 and is accompanied by
-`oai-authenticated-user-full-name-encoding: percent-encoded-utf-8`.
-
-Treat the full name as optional and fall back to email when it is absent:
-
-```tsx
-import { headers } from "next/headers";
-
-export default async function Home() {
-  const requestHeaders = await headers();
-  const email = requestHeaders.get("oai-authenticated-user-email");
-  const encodedFullName = requestHeaders.get("oai-authenticated-user-full-name");
-  const fullName =
-    encodedFullName &&
-    requestHeaders.get("oai-authenticated-user-full-name-encoding") ===
-      "percent-encoded-utf-8"
-      ? decodeURIComponent(encodedFullName)
-      : null;
-
-  const displayName = fullName ?? email;
-  // ...
-}
+```bash
+npm ci
+npm run dev
 ```
 
-## Optional Dispatch-Owned ChatGPT Sign-In
+Open the local URL shown in the terminal.
 
-Import the ready-to-use helpers from `app/chatgpt-auth.ts` when the site needs
-optional or required ChatGPT sign-in:
+The public datasets used by the current prototype do not require private API keys. Internet access is required to load live maps, weather, geocoding, and NYC Open Data results.
 
-- Use `getChatGPTUser()` for optional signed-in UI.
-- Use `requireChatGPTUser(returnTo)` for server-rendered pages that should send
-  anonymous visitors through Sign in with ChatGPT.
-- Use `chatGPTSignInPath(returnTo)` and `chatGPTSignOutPath(returnTo)` for
-  browser links or actions.
-- Pass a same-origin relative `returnTo` path for the destination after sign-in
-  or sign-out. The helper validates and safely encodes it.
-- Mark protected pages with `export const dynamic = "force-dynamic"` because
-  they depend on per-request identity headers.
+### Available commands
 
-Dispatch owns `/signin-with-chatgpt`, `/signout-with-chatgpt`, `/callback`, the
-OAuth cookies, and identity header injection. Do not implement app routes for
-those reserved paths. Routes that do not import and call the helper remain
-anonymous-compatible.
+```bash
+npm run dev
+npm run build
+npm run start
+npm test
+npm run validate:artifact
+```
 
-SIWC establishes identity only; it does not prove workspace membership. Use the
-Sites hosting platform's access policy controls for workspace-wide restrictions,
-or enforce explicit server-side membership or allowlist checks.
+| Command | Purpose |
+| --- | --- |
+| `npm run dev` | Start the local development server |
+| `npm run build` | Build and validate the deployable application |
+| `npm run start` | Start the built application |
+| `npm test` | Build, validate, and verify rendered metadata |
+| `npm run validate:artifact` | Validate an existing deployment artifact |
 
-Use SIWC for account pages, user-specific dashboards, saved records, and write
-actions tied to the current ChatGPT user. Leave public content anonymous.
+## Project Structure
 
-## Diagnostic Commands
+```text
+app/
+  advanced-code-red-dashboard.tsx  Main dashboard and data logic
+  codered-advanced.css             Dashboard styling
+  page.tsx                         Application entry page
+  layout.tsx                       Root layout
+public/                            Static assets
+tests/                             Application verification
+scripts/                           Build and validation helpers
+worker/                            Cloudflare-compatible worker entry
+```
 
-- `npm run install:ci`: perform the one bounded lockfile install
-- `npm run dev`: start the Vite/Vinext development server
-- `npm run build`: build and validate the deployable Sites artifact
-- `npm run start`: start the built Vinext application
-- `npm test`: build, validate, and verify the rendered development-preview metadata
-- `npm run validate:artifact`: recheck an existing artifact's manifest and ESM `default.fetch` export
-- `npm run db:generate`: generate Drizzle migrations after schema changes
+## Limitations
 
-Use build and validation commands for targeted diagnosis after a remote failure, not as part of the normal checkpoint path.
+- The demand model is a prototype and has not been clinically or operationally validated.
+- Public EMS data is historical and may not reflect current unit availability.
+- ZIP-to-neighborhood associations introduce geographic approximation.
+- Facility records may lag real-world openings, closures, or temporary status changes.
+- The CodeRed Agent provides dashboard guidance, not medical or dispatch instructions.
+- Network or upstream API outages can temporarily limit live information.
 
-The timeout defaults can be overridden for a controlled canary with `SITES_INSTALL_TIMEOUT`, `SITES_INSTALL_KILL_AFTER`, `SITES_BUILD_TIMEOUT`, and `SITES_BUILD_KILL_AFTER`. A timeout fails the command; the helpers never retry an unchanged install or build.
+## Roadmap
 
-## Learn More
+CodeRed's next phase is a multi-hazard EMS preparedness platform. Planned directions include:
 
-- [vinext Documentation](https://github.com/cloudflare/vinext)
-- [Drizzle D1 Guide](https://orm.drizzle.team/docs/get-started/d1-new)
+- extreme cold and wind-chill risk;
+- heavy rain and flash-flood exposure;
+- snow, ice, and winter access constraints;
+- wildfire smoke and air-quality emergencies;
+- severe wind, coastal storms, and power outages;
+- event and crowd-related demand signals;
+- authorized live hospital-capacity and unit-status integrations;
+- emergency travel-time and route analysis;
+- ZIP-level statistical or machine-learning models trained on joined hourly weather and EMS history;
+- rolling back-tests, confidence intervals, calibration, and neighborhood-level performance monitoring; and
+- multilingual and accessibility-focused operational interfaces.
+
+## Responsible Use
+
+CodeRed is intended for research, preparedness, and hackathon demonstration. Any production use would require data-governance review, security testing, accessibility testing, documented model performance, ongoing monitoring, and approval from the relevant EMS and public-health authorities.
+
+## License
+
+No license has been selected yet. Until a license is added, the repository remains under standard copyright protection.
